@@ -1,0 +1,232 @@
+"""Single-video preview/download service. Run behind HTTPS and restricted egress."""
+import os, re, secrets, subprocess, sys, tempfile, time, threading, shutil, asyncio, signal, logging, json, math
+from contextlib import asynccontextmanager, suppress
+from collections import defaultdict, deque
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs, urlencode, urlunsplit
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+from starlette.middleware.cors import CORSMiddleware
+
+ROOT=Path(tempfile.mkdtemp(prefix="vixrola-media-",dir=os.environ.get("VIX_TEMP_DIR", tempfile.gettempdir())))
+MAX=50*1024*1024
+LOG=logging.getLogger("uvicorn.error")
+DIAGNOSTIC_VERSION="2026-12-24-v4"
+FORMAT_SELECTOR="best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]"
+TTL=600
+LOCK=threading.Lock()
+SLOTS=threading.BoundedSemaphore(2)
+JOBS={}
+RATE=defaultdict(deque)
+PLATFORMS={
+ "instagram": ({"www.instagram.com","instagram.com"}, r"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?", "Instagram"),
+ "facebook": ({"www.facebook.com","facebook.com","m.facebook.com"}, r"/(?:watch/?|reel/[0-9]+/?|[A-Za-z0-9_.-]+/videos/[0-9]+/?)", "facebook,facebook:reel"),
+}
+@asynccontextmanager
+async def lifespan(_):
+    async def janitor():
+        while True:
+            await asyncio.sleep(30)
+            with LOCK: clean()
+    task=asyncio.create_task(janitor())
+    try: yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError): await task
+        with LOCK:
+            for folder,_,_ in JOBS.values():shutil.rmtree(folder,ignore_errors=True)
+            JOBS.clear()
+        shutil.rmtree(ROOT,ignore_errors=True)
+app=FastAPI(lifespan=lifespan,title="Vixrola video service",docs_url=None,redoc_url=None,openapi_url=None)
+app.add_middleware(CORSMiddleware,allow_origins=["https://vixrola.com","https://www.vixrola.com"],allow_methods=["POST","GET"],allow_headers=["Content-Type"],allow_credentials=False)
+class Input(BaseModel):
+    url: str = Field(max_length=2048)
+    platform: str = Field(default="",max_length=10)
+    permission: bool
+
+def validate(raw, expected=""):
+    if not raw or any(ord(c)<33 or c=="\\" for c in raw):
+        raise HTTPException(400,"Invalid video link.")
+    try:
+        u=urlsplit(raw)
+        if u.scheme!="https" or u.username or u.password or u.port or not u.hostname:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(400,"Use a valid HTTPS video link.")
+    for name,(hosts,pattern,extractor) in PLATFORMS.items():
+        if u.hostname in hosts:
+            if expected and name!=expected:
+                raise HTTPException(400,"Link does not match this platform.")
+            if not re.fullmatch(pattern,u.path):
+                raise HTTPException(400,"Use a link to one video, not a profile or playlist.")
+            if name=="facebook" and u.path.rstrip("/") in ("/watch","") and not re.search(r"(?:^|&)v=[0-9]+(?:&|$)",u.query):
+                raise HTTPException(400,"Use a Facebook video link.")
+            query = ""
+            if name=="facebook" and u.path.rstrip("/") == "/watch":
+                ids=parse_qs(u.query).get("v",[])
+                if len(ids)!=1 or not ids[0].isdigit():
+                    raise HTTPException(400,"Invalid Facebook video ID.")
+                query=urlencode({"v":ids[0]})
+            return name,extractor,urlunsplit(("https",u.hostname,u.path,query,""))
+    raise HTTPException(400,"Unsupported platform.")
+
+def clean():
+    now=time.monotonic()
+    for token,(folder,_,expiry) in list(JOBS.items()):
+        if expiry<=now:
+            JOBS.pop(token,None); shutil.rmtree(folder,ignore_errors=True)
+    for ip,q in list(RATE.items()):
+        while q and now-q[0]>=60:q.popleft()
+        if not q: RATE.pop(ip,None)
+
+def rate(ip):
+    with LOCK:
+        clean()
+        q=RATE[ip]
+        if len(q)>=4 or len(JOBS)>=30:
+            raise HTTPException(429,"Service is busy. Try again shortly.")
+        q.append(time.monotonic())
+
+def diagnostic_reason(output, returncode, missing=False):
+    """Classify locally; never log raw extractor output, URLs, or account data."""
+    message=output.lower()
+    checks=[
+        ("access_restricted",("login required","log in","login is required","private video","not available in your country","http error 403","forbidden","captcha")),
+        ("rate_limited",("http error 429","too many requests","rate limit")),
+        ("size_limit",("larger than max-filesize","exceeds max","file is larger","maximum file size")),
+        ("duration_or_live_filter",("does not pass filter","does not pass the filter","doesn't pass filter","does not pass the match filter","filtered out","duration <= 600")),
+        ("unsupported_format",("requested format is not available","no video formats","no suitable formats","no matching formats")),
+        ("unavailable",("video unavailable","not available","no video could be found","content is not available")),
+        ("network_error",("timed out","connection reset","unable to download webpage","unable to download json","network error")),
+    ]
+    for code,patterns in checks:
+        if any(pattern in message for pattern in patterns):
+            return code
+    if missing:
+        return "no_output_file"
+    return "extractor_failed" if returncode else "unknown"
+
+def verified_duration(file):
+    """The platform may omit duration. Enforce limit on actual downloaded media."""
+    try:
+        check=subprocess.run(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
+            "-show_entries","format=duration:stream=codec_type,duration",
+            "-of","json","-i",str(file)],capture_output=True,timeout=8,check=True)
+        result=json.loads(check.stdout)
+        duration=float(result["format"]["duration"])
+        if not math.isfinite(duration) or not 0<duration<=600:
+            raise ValueError("duration out of range")
+        types={item.get("codec_type") for item in result.get("streams",[])}
+        if not {"video","audio"}.issubset(types):
+            raise ValueError("missing video or audio")
+        for stream in result["streams"]:
+            value=stream.get("duration")
+            if value not in (None,"N/A"):
+                length=float(value)
+                if not math.isfinite(length) or length<0 or length>600:
+                    raise ValueError("stream duration out of range")
+        return duration
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,TypeError):
+        LOG.warning("vixrola_extract reason=media_verification_failed")
+        raise HTTPException(422,{"message":"Video duration or format could not be verified within the supported limits.","reason":"media_verification_failed"})
+
+def extract(url, extractor, folder):
+    # No cookies, credentials, proxies, impersonation, arbitrary extractors, user flags, or access bypass.
+    dest=str(Path(folder)/"video.%(ext)s")
+    cmd=[sys.executable,"-m","yt_dlp","--ignore-config","--no-playlist",
+         "--use-extractors",extractor,"--max-downloads","1",
+         "--socket-timeout","8","--retries","0","--fragment-retries","0",
+         "--extractor-retries","0","--max-filesize","50M",
+         "--match-filters","!is_live & duration <=? 600",
+         "--format",FORMAT_SELECTOR,"--merge-output-format","mp4",
+         "--downloader","native","--no-progress","--no-mtime","--no-simulate","--output",dest,"--",url]
+    env={k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","SYSTEMROOT","SSL_CERT_FILE","SSL_CERT_DIR")}
+    try:
+        with tempfile.TemporaryFile() as diagnostic:
+            with subprocess.Popen(cmd,stdout=diagnostic,stderr=subprocess.STDOUT,env=env,start_new_session=True) as proc:
+                started=time.monotonic()
+                while proc.poll() is None:
+                    total=sum(p.stat().st_size for p in Path(folder).iterdir() if p.is_file())
+                    if time.monotonic()-started>65 or total>MAX or os.fstat(diagnostic.fileno()).st_size>262144:
+                        os.killpg(proc.pid,signal.SIGKILL);proc.wait()
+                        LOG.warning("vixrola_extract reason=resource_limit extractor=%s",extractor)
+                        raise HTTPException(422,"Video exceeded the time or size limit.")
+                    time.sleep(.2)
+                returncode=proc.returncode
+            diagnostic.seek(max(0,os.fstat(diagnostic.fileno()).st_size-32768))
+            detail=diagnostic.read(32768).decode("utf-8","replace")
+        file=Path(folder)/"video.mp4"
+        if returncode!=0 or not file.is_file() or not 0<file.stat().st_size<=MAX:
+            reason=diagnostic_reason(detail,returncode,missing=not file.is_file())
+            LOG.warning("vixrola_extract reason=%s extractor=%s exit_code=%s",reason,extractor,returncode)
+            raise HTTPException(422,{"message":"No supported MP4 was returned.","reason":reason})
+    except OSError:
+        LOG.warning("vixrola_extract reason=engine_unavailable extractor=%s",extractor)
+        raise HTTPException(503,"Download engine is unavailable.")
+    with file.open("rb") as f:
+        if f.read(12)[4:8]!=b"ftyp":
+            LOG.warning("vixrola_extract reason=invalid_mp4 extractor=%s",extractor)
+            raise HTTPException(422,"Invalid MP4 output.")
+    duration=verified_duration(file)
+    LOG.info("vixrola_extract success extractor=%s bytes=%s duration=%s",extractor,file.stat().st_size,duration)
+    return file
+
+@app.get("/api/health")
+def health():
+    return {"status":"ok","diagnostic_version":DIAGNOSTIC_VERSION,"platforms":list(PLATFORMS),"max_mb":50,"downloads_enabled":os.environ.get("VIX_ENABLE_DOWNLOADS")=="1"}
+
+@app.post("/api/prepare")
+def prepare(body:Input,request:Request):
+    if not body.permission:
+        raise HTTPException(400,"Only download content you own or are permitted to save.")
+    platform,extractor,url=validate(body.url,body.platform)
+    if os.environ.get("VIX_ENABLE_DOWNLOADS")!="1":
+        raise HTTPException(503,"Downloads are not enabled on this server.")
+    rate(request.client.host if request.client else "unknown")
+    if not SLOTS.acquire(False):
+        raise HTTPException(429,"Service is busy. Try again shortly.")
+    folder=Path(tempfile.mkdtemp(prefix="job-",dir=ROOT))
+    committed=False
+    try:
+        file=extract(url,extractor,folder)
+        token=secrets.token_urlsafe(24)
+        with LOCK:
+            JOBS[token]=(folder,platform,time.monotonic()+TTL)
+        committed=True
+        return {"platform":platform,"format":"MP4","bytes":file.stat().st_size,
+                "download_path":"/api/file/"+token,"expires_in":TTL}
+    finally:
+        if not committed:shutil.rmtree(folder,ignore_errors=True)
+        SLOTS.release()
+
+@app.get("/api/file/{token}")
+def get_file(token:str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32}",token):
+        raise HTTPException(404,"File expired or not found.")
+    with LOCK:
+        clean()
+        entry=JOBS.pop(token,None)
+    if entry is None:raise HTTPException(404,"File expired or not found.")
+    folder,platform,_=entry
+    return FileResponse(folder/"video.mp4",media_type="video/mp4",filename=f"vixrola-{platform}.mp4",
+                        headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"},
+                        background=BackgroundTask(shutil.rmtree,folder,ignore_errors=True))
+
+@app.middleware("http")
+async def protect(request,call_next):
+    if request.url.path.startswith("/api/"):
+        if request.method=="POST" and (not request.headers.get("content-length","").isdigit() or int(request.headers.get("content-length","0"))>5000):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail":"Request body too large."},status_code=413)
+        if request.method=="POST" and request.headers.get("origin") not in (None,"https://vixrola.com","https://www.vixrola.com") and not (os.environ.get("VIX_LOCAL_TEST")=="1" and request.headers.get("origin","").startswith("http://127.0.0.1:")):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail":"Origin not allowed."},status_code=403)
+        response=await call_next(request)
+        response.headers["Cache-Control"]="no-store"
+        response.headers["X-Content-Type-Options"]="nosniff"
+        return response
+    return await call_next(request)
+
+
