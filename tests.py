@@ -23,5 +23,17 @@ class API(unittest.TestCase):
     def test_permission(self):
         response=self.client.post("/api/prepare",json={"url":"https://www.facebook.com/reel/12345/","permission":False})
         self.assertEqual(response.status_code,400)
+    def test_facebook_share_redirect_guard(self):
+        from urllib.error import HTTPError
+        class FakeOpener:
+            def __init__(self,location):self.location=location
+            def open(self,request,timeout):
+                raise HTTPError(request.full_url,302,"Redirect",{"Location":self.location},None)
+        share="https://www.facebook.com/share/r/1axXPqCm3K/"
+        with patch.object(app,"build_opener",return_value=FakeOpener("/reel/1510900087577415/")):
+            self.assertEqual(app.validate(share,"facebook")[2],"https://www.facebook.com/reel/1510900087577415/")
+        with patch.object(app,"build_opener",return_value=FakeOpener("http://127.0.0.1/private")):
+            with self.assertRaises(app.HTTPException):app.validate(share,"facebook")
 
 if __name__=="__main__": unittest.main()
+
