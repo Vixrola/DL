@@ -16,7 +16,7 @@ ROOT=Path(tempfile.mkdtemp(prefix="vixrola-media-",dir=os.environ.get("VIX_TEMP_
 MAX=50*1024*1024
 LOG=logging.getLogger("uvicorn.error")
 DIAGNOSTIC_VERSION="2026-12-24-v4"
-FORMAT_SELECTOR="best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]"
+FORMAT_SELECTOR="bestvideo[ext=mp4][acodec=none]+bestaudio[ext=m4a]/best[ext=mp4][vcodec!=none][acodec!=none]"
 TTL=600
 LOCK=threading.Lock()
 SLOTS=threading.BoundedSemaphore(2)
