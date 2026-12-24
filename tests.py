@@ -23,6 +23,15 @@ class API(unittest.TestCase):
     def test_permission(self):
         response=self.client.post("/api/prepare",json={"url":"https://www.facebook.com/reel/12345/","permission":False})
         self.assertEqual(response.status_code,400)
+    def test_separate_video_audio_selected_before_unknown_combined(self):
+        import yt_dlp
+        formats=[
+            {"format_id":"audio","url":"https://example.invalid/audio.m4a","ext":"m4a","vcodec":"none","acodec":"mp4a","protocol":"https"},
+            {"format_id":"unknown","url":"https://example.invalid/unknown.mp4","ext":"mp4","vcodec":None,"acodec":None,"protocol":"https"},
+            {"format_id":"video","url":"https://example.invalid/video.mp4","ext":"mp4","vcodec":"avc1","acodec":"none","protocol":"https"}]
+        with yt_dlp.YoutubeDL({"quiet":True}) as ydl:
+            chosen=list(ydl.build_format_selector(app.FORMAT_SELECTOR)({"formats":formats,"has_merged_format":False,"incomplete_formats":False}))
+        self.assertEqual({item["format_id"] for item in chosen[0]["requested_formats"]},{"video","audio"})
     def test_facebook_share_redirect_guard(self):
         from urllib.error import HTTPError
         class FakeOpener:
