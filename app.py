@@ -3,7 +3,9 @@ import os, re, secrets, subprocess, sys, tempfile, time, threading, shutil, asyn
 from contextlib import asynccontextmanager, suppress
 from collections import defaultdict, deque
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs, urlencode, urlunsplit
+from urllib.parse import urlsplit, parse_qs, urlencode, urlunsplit, urljoin
+from urllib.request import Request as HTTPRequest, build_opener, HTTPSHandler, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -22,8 +24,34 @@ JOBS={}
 RATE=defaultdict(deque)
 PLATFORMS={
  "instagram": ({"www.instagram.com","instagram.com"}, r"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?", "Instagram"),
- "facebook": ({"www.facebook.com","facebook.com","m.facebook.com"}, r"/(?:watch/?|reel/[0-9]+/?|[A-Za-z0-9_.-]+/videos/[0-9]+/?)", "facebook,facebook:reel"),
+ "facebook": ({"www.facebook.com","facebook.com","m.facebook.com"}, r"/(?:watch/?|reel/[0-9]+/?|[A-Za-z0-9_.-]+/videos/[0-9]+/?|share/r/[A-Za-z0-9_-]+/?)", "facebook,facebook:reel"),
 }
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def resolve_facebook_share(raw):
+    """Resolve only Facebook's share shortlink to a numbered Facebook Reel."""
+    opener=build_opener(HTTPSHandler(), NoRedirect())
+    current=raw
+    for _ in range(4):
+        u=urlsplit(current)
+        if u.scheme!="https" or u.hostname not in PLATFORMS["facebook"][0] or u.username or u.password or u.port:
+            break
+        if re.fullmatch(r"/reel/[0-9]+/?",u.path):
+            return urlunsplit(("https",u.hostname,u.path,"",""))
+        if not re.fullmatch(r"/share/r/[A-Za-z0-9_-]+/?",u.path):
+            break
+        try:
+            with opener.open(HTTPRequest(current,method="HEAD"),timeout=6) as response:
+                location=response.headers.get("Location")
+        except HTTPError as error:
+            location=error.headers.get("Location") if error.code in (301,302,303,307,308) else None
+        except (URLError,TimeoutError,OSError):
+            location=None
+        if not location: break
+        current=urljoin(current,location)
+    raise HTTPException(422,"Facebook share link could not be resolved to a Reel.")
 @asynccontextmanager
 async def lifespan(_):
     async def janitor():
@@ -61,6 +89,8 @@ def validate(raw, expected=""):
                 raise HTTPException(400,"Link does not match this platform.")
             if not re.fullmatch(pattern,u.path):
                 raise HTTPException(400,"Use a link to one video, not a profile or playlist.")
+            if name=="facebook" and u.path.startswith("/share/r/"):
+                return name,extractor,resolve_facebook_share(urlunsplit(("https",u.hostname,u.path,"","")))
             if name=="facebook" and u.path.rstrip("/") in ("/watch","") and not re.search(r"(?:^|&)v=[0-9]+(?:&|$)",u.query):
                 raise HTTPException(400,"Use a Facebook video link.")
             query = ""
@@ -228,5 +258,6 @@ async def protect(request,call_next):
         response.headers["X-Content-Type-Options"]="nosniff"
         return response
     return await call_next(request)
+
 
 
