@@ -15,7 +15,7 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT=Path(tempfile.mkdtemp(prefix="vixrola-media-",dir=os.environ.get("VIX_TEMP_DIR", tempfile.gettempdir())))
 MAX=50*1024*1024
 LOG=logging.getLogger("uvicorn.error")
-DIAGNOSTIC_VERSION="2026-12-25-v5"
+DIAGNOSTIC_VERSION="2026-12-25-v6"
 FORMAT_SELECTOR="bestvideo[ext=mp4][acodec=none]+bestaudio[ext=m4a]/best[ext=mp4][vcodec!=none][acodec!=none]"
 TTL=600
 LOCK=threading.Lock()
@@ -27,6 +27,7 @@ PLATFORMS={
  "facebook": ({"www.facebook.com","facebook.com","m.facebook.com"}, r"/(?:watch/?|reel/[0-9]+/?|[A-Za-z0-9_.-]+/videos/[0-9]+/?|share/r/[A-Za-z0-9_-]+/?)", "facebook,facebook:reel"),
  "pinterest": ({"www.pinterest.com","pinterest.com"}, r"/pin/(?:[A-Za-z0-9_-]+--)?[0-9]+/?", "Pinterest"),
  "tiktok": ({"www.tiktok.com","tiktok.com"}, r"/@[A-Za-z0-9_.-]+/video/[0-9]+/?", "TikTok"),
+ "twitter": ({"x.com","www.x.com","twitter.com","www.twitter.com","mobile.twitter.com"}, r"/(?:[A-Za-z0-9_]+|i/web)/status/[0-9]+(?:/video/[1-4])?/?", "twitter"),
 }
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
