@@ -68,7 +68,7 @@ async def lifespan(_):
             JOBS.clear()
         shutil.rmtree(ROOT,ignore_errors=True)
 app=FastAPI(lifespan=lifespan,title="Vixrola video service",docs_url=None,redoc_url=None,openapi_url=None)
-app.add_middleware(CORSMiddleware,allow_origins=["https://vixrola.com","https://www.vixrola.com"],allow_methods=["POST","GET"],allow_headers=["Content-Type"],allow_credentials=False)
+app.add_middleware(CORSMiddleware,allow_origins=["https://vixrola.com","https://www.vixrola.com","https://fbgt.vdzip.com"],allow_methods=["POST","GET"],allow_headers=["Content-Type"],allow_credentials=False)
 class Input(BaseModel):
     url: str = Field(max_length=2048)
     platform: str = Field(default="",max_length=10)
