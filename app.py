@@ -250,7 +250,7 @@ async def protect(request,call_next):
         if request.method=="POST" and (not request.headers.get("content-length","").isdigit() or int(request.headers.get("content-length","0"))>5000):
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail":"Request body too large."},status_code=413)
-        if request.method=="POST" and request.headers.get("origin") not in (None,"https://vixrola.com","https://www.vixrola.com") and not (os.environ.get("VIX_LOCAL_TEST")=="1" and request.headers.get("origin","").startswith("http://127.0.0.1:")):
+        if request.method=="POST" and request.headers.get("origin") not in (None,"https://vixrola.com","https://www.vixrola.com","https://fbgt.vdzip.com") and not (os.environ.get("VIX_LOCAL_TEST")=="1" and request.headers.get("origin","").startswith("http://127.0.0.1:")):
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail":"Origin not allowed."},status_code=403)
         response=await call_next(request)
