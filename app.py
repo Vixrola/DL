@@ -188,7 +188,9 @@ def extract(url, extractor, folder):
             diagnostic.seek(max(0,os.fstat(diagnostic.fileno()).st_size-32768))
             detail=diagnostic.read(32768).decode("utf-8","replace")
         file=Path(folder)/"video.mp4"
-        if returncode!=0 or not file.is_file() or not 0<file.stat().st_size<=MAX:
+        # A single completed yt-dlp download may exit 101 at --max-downloads 1.
+        # Never accept missing or oversized files; MP4 signature and stream verification still run below.
+        if returncode not in (0,101) or not file.is_file() or not 0<file.stat().st_size<=MAX:
             reason=diagnostic_reason(detail,returncode,missing=not file.is_file())
             LOG.warning("vixrola_extract reason=%s extractor=%s exit_code=%s",reason,extractor,returncode)
             raise HTTPException(422,{"message":"No supported MP4 was returned.","reason":reason})
