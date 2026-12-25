@@ -15,7 +15,7 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT=Path(tempfile.mkdtemp(prefix="vixrola-media-",dir=os.environ.get("VIX_TEMP_DIR", tempfile.gettempdir())))
 MAX=50*1024*1024
 LOG=logging.getLogger("uvicorn.error")
-DIAGNOSTIC_VERSION="2026-12-25-v8"
+DIAGNOSTIC_VERSION="2026-12-25-v9-share"
 FORMAT_SELECTOR="bestvideo[ext=mp4][acodec=none]+bestaudio[ext=m4a]/best[ext=mp4][vcodec!=none][acodec!=none]"
 # Pinterest HLS can describe its audio rendition with ext=mp4, not m4a.
 PINTEREST_FORMAT_SELECTOR=FORMAT_SELECTOR+"/bestvideo[ext=mp4][acodec=none]+bestaudio[ext=mp4][vcodec=none]"
@@ -39,27 +39,61 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 def resolve_facebook_share(raw):
-    """Resolve only Facebook's share shortlink to a numbered Facebook Reel."""
+    """Resolve a public Facebook share link using bounded, same-domain HTTP redirects."""
     opener=build_opener(HTTPSHandler(), NoRedirect())
     current=raw
+    redirects={301,302,303,307,308}
+    blocked={401,403,429,451}
+    seen=set()
+    def request_location(url,method):
+        try:
+            with opener.open(HTTPRequest(url,method=method),timeout=6) as response:
+                return response.getcode(),response.headers.get("Location")
+        except HTTPError as error:
+            return error.code,error.headers.get("Location") if error.code in redirects else None
+        except (URLError,TimeoutError,OSError):
+            return 0,None
     for _ in range(4):
-        u=urlsplit(current)
-        if u.scheme!="https" or u.hostname not in PLATFORMS["facebook"][0] or u.username or u.password or u.port:
+        try:
+            u=urlsplit(current)
+            safe=(u.scheme=="https" and u.hostname in PLATFORMS["facebook"][0]
+                  and not u.username and not u.password and not u.port
+                  and not any(ord(c)<33 or c=="\\" for c in current))
+        except ValueError:
+            safe=False
+        if not safe or current in seen:
+            LOG.info("facebook_share_resolution stopped reason=invalid_destination_or_loop")
             break
+        seen.add(current)
         if re.fullmatch(r"/reel/[0-9]+/?",u.path):
             return urlunsplit(("https",u.hostname,u.path,"",""))
         if not re.fullmatch(r"/share/r/[A-Za-z0-9_-]+/?",u.path):
+            LOG.info("facebook_share_resolution stopped reason=non_reel_destination")
             break
-        try:
-            with opener.open(HTTPRequest(current,method="HEAD"),timeout=6) as response:
-                location=response.headers.get("Location")
-        except HTTPError as error:
-            location=error.headers.get("Location") if error.code in (301,302,303,307,308) else None
-        except (URLError,TimeoutError,OSError):
-            location=None
-        if not location: break
+        code,location=request_location(current,"HEAD")
+        # Some public share endpoints don't implement HEAD. A normal GET is
+        # allowed only if HEAD was successful or explicitly unsupported.
+        # Never retry a permission/rate-limit error or follow a login wall.
+        if code in (200,204,405,501) and not location:
+            code,location=request_location(current,"GET")
+        if code in blocked:
+            LOG.info("facebook_share_resolution stopped status=%s reason=access_restricted",code)
+            raise HTTPException(422,"Facebook did not allow public share-link resolution. Use the direct Reel link.")
+        if code not in redirects or not location:
+            LOG.info("facebook_share_resolution stopped status=%s reason=no_public_redirect",code)
+            break
         current=urljoin(current,location)
-    raise HTTPException(422,"Facebook share link could not be resolved to a Reel.")
+        # Validate the final numbered Reel immediately, including on the last hop.
+        try:
+            target=urlsplit(current)
+            if (target.scheme=="https" and target.hostname in PLATFORMS["facebook"][0]
+                and not target.username and not target.password and not target.port
+                and not any(ord(c)<33 or c=="\\" for c in current)
+                and re.fullmatch(r"/reel/[0-9]+/?",target.path)):
+                return urlunsplit(("https",target.hostname,target.path,"",""))
+        except ValueError:
+            break
+    raise HTTPException(422,"Facebook share link could not be resolved to a Reel. Open it in Facebook and copy the direct Reel link.")
 @asynccontextmanager
 async def lifespan(_):
     async def janitor():
