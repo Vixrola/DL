@@ -15,7 +15,7 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT=Path(tempfile.mkdtemp(prefix="vixrola-media-",dir=os.environ.get("VIX_TEMP_DIR", tempfile.gettempdir())))
 MAX=50*1024*1024
 LOG=logging.getLogger("uvicorn.error")
-DIAGNOSTIC_VERSION="2026-12-24-v4"
+DIAGNOSTIC_VERSION="2026-12-25-v5"
 FORMAT_SELECTOR="bestvideo[ext=mp4][acodec=none]+bestaudio[ext=m4a]/best[ext=mp4][vcodec!=none][acodec!=none]"
 TTL=600
 LOCK=threading.Lock()
@@ -25,6 +25,8 @@ RATE=defaultdict(deque)
 PLATFORMS={
  "instagram": ({"www.instagram.com","instagram.com"}, r"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?", "Instagram"),
  "facebook": ({"www.facebook.com","facebook.com","m.facebook.com"}, r"/(?:watch/?|reel/[0-9]+/?|[A-Za-z0-9_.-]+/videos/[0-9]+/?|share/r/[A-Za-z0-9_-]+/?)", "facebook,facebook:reel"),
+ "pinterest": ({"www.pinterest.com","pinterest.com"}, r"/pin/(?:[A-Za-z0-9_-]+--)?[0-9]+/?", "Pinterest"),
+ "tiktok": ({"www.tiktok.com","tiktok.com"}, r"/@[A-Za-z0-9_.-]+/video/[0-9]+/?", "TikTok"),
 }
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -99,7 +101,8 @@ def validate(raw, expected=""):
                 if len(ids)!=1 or not ids[0].isdigit():
                     raise HTTPException(400,"Invalid Facebook video ID.")
                 query=urlencode({"v":ids[0]})
-            return name,extractor,urlunsplit(("https",u.hostname,u.path,query,""))
+            host = {"pinterest":"www.pinterest.com","tiktok":"www.tiktok.com"}.get(name,u.hostname)
+            return name,extractor,urlunsplit(("https",host,u.path,query,""))
     raise HTTPException(400,"Unsupported platform.")
 
 def clean():
