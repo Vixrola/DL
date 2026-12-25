@@ -15,10 +15,13 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT=Path(tempfile.mkdtemp(prefix="vixrola-media-",dir=os.environ.get("VIX_TEMP_DIR", tempfile.gettempdir())))
 MAX=50*1024*1024
 LOG=logging.getLogger("uvicorn.error")
-DIAGNOSTIC_VERSION="2026-12-25-v7"
+DIAGNOSTIC_VERSION="2026-12-25-v8"
 FORMAT_SELECTOR="bestvideo[ext=mp4][acodec=none]+bestaudio[ext=m4a]/best[ext=mp4][vcodec!=none][acodec!=none]"
 # Pinterest HLS can describe its audio rendition with ext=mp4, not m4a.
 PINTEREST_FORMAT_SELECTOR=FORMAT_SELECTOR+"/bestvideo[ext=mp4][acodec=none]+bestaudio[ext=mp4][vcodec=none]"
+# Twitter HLS has the same MP4 audio rendition; native muxed MP4 is also allowed,
+# but the final MP4 must pass signature, audio/video stream and duration verification.
+TWITTER_FORMAT_SELECTOR=PINTEREST_FORMAT_SELECTOR+"/best[ext=mp4][protocol=https]"
 TTL=600
 LOCK=threading.Lock()
 SLOTS=threading.BoundedSemaphore(2)
@@ -176,7 +179,7 @@ def extract(url, extractor, folder):
          "--socket-timeout","8","--retries","0","--fragment-retries","0",
          "--extractor-retries","0","--max-filesize","50M",
          "--match-filters","!is_live & duration <=? 600",
-         "--format",PINTEREST_FORMAT_SELECTOR if extractor=="Pinterest" else FORMAT_SELECTOR,"--merge-output-format","mp4",
+         "--format",{"Pinterest":PINTEREST_FORMAT_SELECTOR,"twitter":TWITTER_FORMAT_SELECTOR}.get(extractor,FORMAT_SELECTOR),"--merge-output-format","mp4",
          "--downloader","native","--no-progress","--no-mtime","--no-simulate","--output",dest,"--",url]
     env={k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","SYSTEMROOT","SSL_CERT_FILE","SSL_CERT_DIR")}
     try:
